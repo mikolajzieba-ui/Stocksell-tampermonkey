@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         StockSell - pakiet usprawnień
 // @namespace    http://tampermonkey.net/
-// @version      1.6.6
+// @version      1.6.8
 // @description  Opisy Allegro, podsumowanie batchy, lepsze boxy, analiza Pick bez Pack/Match, etykiety błędów i druk pełnych miejsc magazynowych z ofert. Obsługa OLX tymczasowo wyłączona.
 // @match        https://stocksell.io/*
 // @match        https://*.stocksell.io/*
@@ -36,7 +36,7 @@
         const workDay = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Warsaw', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
         const localStation = () => { const value = Number(GM_getValue(stationKey, 0)); return Number.isInteger(value) && value >= 1 && value <= 5 ? value : 0; };
         let observedEmail = null, missingSince = null, lastPresence = -Infinity, lastSignature = '', presenceBusy = false, presenceMessage = '';
-        const onPackingPage = () => location.pathname.replace(/\/$/, '') === '/packing/batch/packing';
+        const onPackingPage = () => /^\/(?:packing\/batch\/packing|pakownia\/pakowanie-wielosztuk)\/?$/.test(location.pathname);
         let snapshot = null, expires = 0, lastPoll = -Infinity, busy = false, message = '', generation = 0;
         const startsKey = 'ss-packing-starts-v1';
         let startCandidate = null, startsBusy = false, lastStartReport = -Infinity, startsMessage = '';
@@ -62,15 +62,26 @@
             });
         }
         GM_addStyle(`
-            .courier-tag:has(.ss-packing-assignee) { max-width:calc(100% - 6px); box-sizing:border-box; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-            .courier-tag .ss-packing-assignee { text-transform:none !important; }
+            .courier-tag:has(.ss-packing-assignee), .desk__tile-courier:has(.ss-packing-assignee) { max-width:calc(100% - 6px); box-sizing:border-box; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+            .courier-tag .ss-packing-assignee, .desk__tile-courier .ss-packing-assignee { text-transform:none !important; }
         `);
         function currentEmail() {
-            // Celowo tylko pole Użytkownik, nigdy mail konta Allegro z tego samego paska.
-            const field = document.querySelector('[data-cy="username"]');
+            // Celowo tylko pole Użytkownik (StockSell lub StockLinker), nigdy mail konta Allegro.
+            const field = document.querySelector('[data-cy="username"], [data-testid="header-user"], .user-menu__name');
             if (!field) return '';
             const value = (field.querySelector('.header')?.textContent || field.textContent.replace(/^\s*Użytkownik:\s*/i, '')).trim().toLowerCase();
             return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value) ? value : '';
+        }
+        function currentCompany() {
+            const domCompany = (document.querySelector('.company-name .header')?.textContent || document.querySelector('.company-name')?.textContent || '').replace(/^\s*Firma:\s*/i, '').trim();
+            if (domCompany) return domCompany;
+            try {
+                const principal = JSON.parse(localStorage.getItem('stocklinker.principal') || 'null');
+                if (principal && principal.companyId !== null && principal.companyId !== undefined && String(principal.companyId).trim() !== '') {
+                    return 'stocklinker:' + String(principal.companyId).trim();
+                }
+            } catch {}
+            return location.hostname.toLowerCase().includes('stocklinker') ? 'stocklinker' : '';
         }
         function reportPresence() {
             if (!configured()) return;
@@ -126,8 +137,13 @@
             } catch { finish(false); }
         }
         function boxNames(label) {
-            const suffix = label.querySelector('.batch-suffix')?.textContent || label.textContent.replace(/^\s*Batch\s+\d+\s*/i, '');
-            const parts = suffix.trim().split(/[\s,;/+]+/).map(value => value.toUpperCase().replace('_', ''));
+            const rawText = label.querySelector('.batch-suffix')?.textContent
+                || Array.from(label.childNodes)
+                    .filter(node => node.nodeType === Node.TEXT_NODE || (node.nodeType === Node.ELEMENT_NODE && !node.classList.contains('ss-suite-box-render')))
+                    .map(node => node.textContent)
+                    .join(' ')
+                    .replace(/^\s*Batch\s+\d+\s*/i, '');
+            const parts = rawText.trim().split(/[\s,;/+]+/).filter(Boolean).map(value => value.toUpperCase().replace('_', ''));
             if (!parts.length || parts.some(value => !/^[A-T][1-3]$/.test(value))) return [];
             return [...new Set(parts)];
         }
@@ -138,16 +154,25 @@
         }
         function captureStart() {
             if (!configured() || !onPackingPage() || !localStation()) return;
-            const summary = document.querySelector('app-packing-order-summary .packing-order-summary');
-            const heading = summary && [...summary.querySelectorAll('h2')].map(el => el.textContent.trim()).find(text => /^Zamówienie numer:\s*[1-9]\d*\s*$/.test(text));
-            const text = summary?.querySelector('.boxes')?.textContent.trim() || '';
-            const match = text.match(/^Multibox:\s*zeskanuj produkt z boxów:\s*((?:[A-T]_?[1-3]\s*)+)$/);
-            const boxes = match ? [...new Set(match[1].trim().split(/\s+/).map(box => box.replace('_', '')))] : [];
+            const summary = document.querySelector('app-packing-order-summary .packing-order-summary')
+                || document.querySelector('[data-testid="desk-order"]')?.closest('.stocklinker-card');
+            const deskOrderEl = summary?.querySelector('[data-testid="desk-order"]');
+            const heading = (deskOrderEl?.textContent || '').trim()
+                || (summary && [...summary.querySelectorAll('h2')].map(el => el.textContent.trim()).find(text => /^Zamówienie numer:\s*[1-9]\d*\s*$/.test(text)))
+                || '';
+            const text = summary?.querySelector('.boxes, .desk__boxes')?.textContent.trim() || '';
+            const match = text.match(/^Multibox:\s*zeskanuj produkt z boxów:\s*((?:[A-T]_?[1-3](?:[\s,;]+|$))+)$/i);
+            const boxes = match ? [...new Set(match[1].trim().split(/[\s,;]+/).filter(Boolean).map(box => box.toUpperCase().replace('_', '')))] : [];
             const mail = currentEmail();
-            const company = (document.querySelector('.company-name .header')?.textContent || document.querySelector('.company-name')?.textContent || '').replace(/^\s*Firma:\s*/i, '').trim();
-            if (!summary || !summary.getClientRects().length || !heading || boxes.length < 2 || !mail || !company) { startCandidate = null; return; }
-            const order = heading.match(/[1-9]\d*\s*$/)[0].trim();
-            const source = [...summary.querySelectorAll('h2')].some(el => /Zamówienie pochodzące z Outleya!/i.test(el.textContent)) ? 'sylius' : 'baselinker';
+            const company = currentCompany();
+            const subtitle = (summary?.querySelector('.room__subtitle')?.textContent || '').trim();
+            let order = heading.match(/^Zamówienie numer:\s*([1-9]\d{0,19})\s*$/i)?.[1] || '';
+            if (!order && deskOrderEl) {
+                order = subtitle.match(/\b([1-9]\d{4,19})\b/)?.[1]
+                    || heading.replace(/^Zamówienie numer:\s*/i, '').replace(/\D+/g, '').replace(/^0+/, '').slice(0, 20);
+            }
+            if (!summary || !summary.getClientRects().length || !order || !/^[1-9]\d{0,19}$/.test(order) || boxes.length < 2 || !mail || !company) { startCandidate = null; return; }
+            const source = ([...summary.querySelectorAll('h2')].some(el => /Zamówienie pochodzące z Outleya!/i.test(el.textContent)) || /\b(?:outley|sylius)\b/i.test(subtitle)) ? 'sylius' : 'baselinker';
             const identity = JSON.stringify([company.toLowerCase(), source, order]);
             const signature = JSON.stringify([identity, mail, localStation(), boxes]);
             if (startCandidate?.signature !== signature) {
@@ -203,15 +228,20 @@
         }
         function render() {
             const usable = onPackingPage() && snapshot && performance.now() < expires;
-            document.querySelectorAll('app-consolidated-orders .box').forEach(box => {
-                const label = box.querySelector('.order-name');
+            document.querySelectorAll('app-consolidated-orders .box, app-packing-desk [data-testid="consolidated-order"], app-packing-desk .desk__tile').forEach(box => {
+                const label = box.querySelector('.order-name, .desk__tile-name');
                 const names = label ? boxNames(label) : [];
                 const owner = usable && names.length > 1 ? (snapshot.packingOwners || snapshot.owners)[names[0]] : null;
                 if (!owner) { removeAssignment(box); return; }
-                let tag = box.querySelector('.courier-tag');
+                const isLinker = box.matches('.desk__tile, [data-testid="consolidated-order"]');
+                const nativeTag = box.querySelector(isLinker
+                    ? '[data-testid="consolidated-courier"]:not(.ss-packing-own-tag), .desk__tile-courier:not(.ss-packing-own-tag)'
+                    : '.courier-tag:not(.ss-packing-own-tag)');
+                if (nativeTag) box.querySelectorAll('.ss-packing-own-tag').forEach(element => element.remove());
+                let tag = nativeTag || box.querySelector('.ss-packing-own-tag');
                 if (!tag) {
                     tag = document.createElement('span');
-                    tag.className = 'courier-tag ss-packing-own-tag';
+                    tag.className = (isLinker ? 'desk__tile-courier' : 'courier-tag') + ' ss-packing-own-tag';
                     box.appendChild(tag);
                 }
                 let annotation = tag.querySelector('.ss-packing-assignee');
@@ -283,23 +313,23 @@
     // ESTILA PACKING ASSIGNMENTS END
 
     const SELECTORS = {
-        scanInput: 'input.mat-input-element, input[autofocus]',
+        scanInput: 'input[data-testid="desk-code"], input.mat-input-element, input[autofocus]',
         batchList: 'app-batch-list',
         csvButton: 'button',
-        logsTable: 'mat-table, .logs-table'
+        logsTable: 'mat-table, .logs-table, table[data-testid="warehouse-log-table"], .warehouse-log__table'
     };
 
     function isBatchPage() {
-        return /^\/packing\/batch\/?$/.test(location.pathname);
+        return /^\/(?:packing\/batch|pakownia\/partie)\/?$/.test(location.pathname);
     }
 
     function isPackingPage() {
-        return location.href.includes('packing-singles') ||
-            location.href.includes('packing/batch/packing');
+        return /^\/(?:packing\/batch\/packing(?:-singles)?|pakownia\/pakowanie-(?:wielosztuk|jednosztuk))\/?$/.test(location.pathname);
     }
 
     function isLogsPage() {
-        return location.href.includes('/history/logs');
+        return location.pathname.includes('/history/logs') ||
+            /^\/magazyn\/logi(?:\/|$)/.test(location.pathname);
     }
 
     function findButtonByText(text) {
@@ -311,17 +341,48 @@
     // MODUL 1: pobieranie opisu i wad z Allegro + focus po wydruku etykiety
     // ---------------------------------------------------------------------
     (function allegroDescriptionsModule() {
+        GM_addStyle(`
+            .ss-suite-allegro-description {
+                margin-top:10px;
+                padding:12px 14px;
+                background:var(--stocklinker-warning-bg, #fff3cd);
+                border:1px solid var(--stocklinker-border, #ffeeba);
+                border-left:4px solid var(--stocklinker-amber, #856404);
+                font-size:13px;
+                color:var(--stocklinker-warning-text, #333);
+                max-width:700px;
+                display:block;
+                white-space:normal;
+                border-radius:var(--stocklinker-radius-sm, 4px);
+                box-shadow:var(--stocklinker-shadow-sm, none);
+            }
+            .ss-suite-allegro-description hr {
+                margin:15px 0;
+                border:0;
+                border-top:2px dashed var(--stocklinker-amber, #856404);
+            }
+            .ss-suite-allegro-status {
+                color:var(--stocklinker-accent, #007bff);
+                font-size:12px;
+                font-weight:700;
+                margin-top:5px;
+            }
+            .ss-suite-allegro-status.ss-is-error {
+                color:var(--stocklinker-danger, #d32f2f);
+            }
+        `);
         const indicator = document.createElement('div');
         indicator.id = 'ss-suite-allegro-indicator';
         indicator.style.cssText = [
             'position:fixed',
             'bottom:10px',
             'left:10px',
-            'width:15px',
-            'height:15px',
+            'width:14px',
+            'height:14px',
             'border-radius:50%',
             'z-index:999999',
-            'box-shadow:0 0 5px rgba(0,0,0,.3)',
+            'border:2px solid var(--stocklinker-surface, #fff)',
+            'box-shadow:var(--stocklinker-shadow-sm, 0 0 5px rgba(0,0,0,.3))',
             'background:#9e9e9e'
         ].join(';');
         document.body.appendChild(indicator);
@@ -351,7 +412,7 @@
             }
             if (defectContainer && defectContainer !== descriptionContainer) {
                 if (result) {
-                    result += "<hr style='margin:15px 0;border:0;border-top:2px dashed #856404;'>";
+                    result += "<hr>";
                 }
                 result += defectContainer.innerHTML;
             }
@@ -362,19 +423,6 @@
         function appendDescription(link, html) {
             const frame = document.createElement('div');
             frame.className = 'ss-suite-allegro-description';
-            frame.style.cssText = [
-                'margin-top:10px',
-                'padding:12px',
-                'background:#fff3cd',
-                'border:1px solid #ffeeba',
-                'border-left:5px solid #856404',
-                'font-size:13px',
-                'color:#333',
-                'max-width:700px',
-                'display:block',
-                'white-space:normal',
-                'border-radius:4px'
-            ].join(';');
             frame.innerHTML = html;
             link.parentNode.appendChild(frame);
         }
@@ -400,7 +448,6 @@
                 const status = document.createElement('div');
                 status.className = 'ss-suite-allegro-status';
                 status.textContent = ' ✈️ Zagranica: Pobieram dane z Allegro...';
-                status.style.cssText = 'color:#007bff;font-size:11px;font-weight:bold;margin-top:5px;';
                 link.parentNode.appendChild(status);
 
                 GM_xmlhttpRequest({
@@ -415,12 +462,12 @@
                         }
 
                         status.textContent = ' ❌ Błąd Allegro - wejdź na Allegro, a następnie odśwież StockSell.';
-                        status.style.color = 'red';
+                        status.classList.add('ss-is-error');
                         link.dataset.ssSuiteAllegroState = 'error';
                     },
                     onerror() {
                         status.textContent = ' ❌ Błąd Allegro - wejdź na Allegro, a następnie odśwież StockSell.';
-                        status.style.color = 'red';
+                        status.classList.add('ss-is-error');
                         link.dataset.ssSuiteAllegroState = 'error';
                     }
                 });
@@ -453,15 +500,219 @@
     // MODUL 2: analiza CSV i podsumowanie batchy
     // ---------------------------------------------------------------------
     (function batchSummaryModule() {
+        GM_addStyle(`
+            #btn-awaryjny-csv {
+                display:inline-flex;
+                align-items:center;
+                justify-content:center;
+                gap:6px;
+                margin-left:15px;
+                min-height:var(--stocklinker-control-height, 36px);
+                padding:0 var(--stocklinker-space-5, 16px);
+                background:var(--stocklinker-accent, #ff9800);
+                color:var(--stocklinker-accent-text, #fff);
+                border:1px solid transparent;
+                border-radius:var(--stocklinker-radius-md, 4px);
+                cursor:pointer;
+                font-family:var(--stocklinker-font, inherit);
+                font-size:inherit;
+                font-weight:700;
+                letter-spacing:.01em;
+                box-shadow:var(--stocklinker-shadow-sm, 0 3px 1px -2px rgba(0,0,0,.2), 0 2px 2px 0 rgba(0,0,0,.14), 0 1px 5px 0 rgba(0,0,0,.12));
+                transition:background var(--stocklinker-transition, .16s ease), box-shadow var(--stocklinker-transition, .16s ease), transform var(--stocklinker-transition, .16s ease);
+            }
+            #btn-awaryjny-csv:hover {
+                background:var(--stocklinker-brand-600, #fb8c00);
+                box-shadow:var(--stocklinker-shadow-md, 0 4px 10px rgba(0,0,0,.18));
+            }
+            #btn-awaryjny-csv:active {
+                background:var(--stocklinker-brand-700, #f57c00);
+                box-shadow:none;
+                transform:translateY(1px);
+            }
+            app-batch-list #btn-awaryjny-csv {
+                margin-left:0;
+            }
+            #ss-batch-csv-status {
+                display:inline-flex;
+                align-items:center;
+                font-size:var(--stocklinker-font-size-sm, 13px);
+                font-weight:600;
+                margin-top:8px;
+                padding:4px 12px;
+                border-radius:var(--stocklinker-radius-pill, 6px);
+                background:var(--stocklinker-success-bg, transparent);
+                color:var(--stocklinker-success-text, #2e7d32);
+            }
+            #ss-batch-csv-status.ss-is-error {
+                background:var(--stocklinker-danger-bg, transparent);
+                color:var(--stocklinker-danger-text, #b71c1c);
+            }
+            app-batch-list #ss-batch-csv-status {
+                margin-top:0;
+                align-self:center;
+            }
+            #stocksell-sumy-batchy {
+                display:inline-flex;
+                align-items:center;
+                margin-left:12px;
+                padding:4px 12px;
+                background:var(--stocklinker-accent-soft, #fff3e0);
+                border:1px solid var(--stocklinker-border, #ffb74d);
+                border-radius:var(--stocklinker-radius-pill, 5px);
+                color:var(--stocklinker-accent-soft-text, #e65100);
+                font-weight:700;
+                font-size:var(--stocklinker-font-size-sm, 15px);
+                vertical-align:middle;
+            }
+            #stocksell-strefy-summary {
+                margin-top:var(--stocklinker-space-5, 40px);
+                padding:var(--stocklinker-space-4, 15px) var(--stocklinker-space-5, 20px);
+                background:var(--stocklinker-surface-sunken, #f8f9fa);
+                color:var(--stocklinker-text, #1a1a1a);
+                border:1px solid var(--stocklinker-border, #dee2e6);
+                border-top:3px solid var(--stocklinker-accent, #4caf50);
+                border-radius:var(--stocklinker-radius-lg, 8px);
+                display:flex;
+                flex-direction:column;
+                gap:18px;
+                font-family:var(--stocklinker-font, inherit);
+            }
+            .ss-summary-header {
+                display:flex;
+                gap:20px;
+                font-size:15px;
+                font-weight:700;
+                margin-bottom:-4px;
+                border-bottom:1px solid var(--stocklinker-border, #e0e0e0);
+                padding-bottom:10px;
+            }
+            .ss-summary-col-all { flex:1; color:var(--stocklinker-text, #455a64); }
+            .ss-summary-col-rem { flex:1; color:var(--stocklinker-danger, #d32f2f); }
+            .ss-summary-rows { display:flex; flex-direction:column; gap:14px; }
+            .ss-batch-pair { display:flex; gap:20px; width:100%; }
+            @media (max-width: 960px) {
+                .ss-summary-header, .ss-batch-pair { flex-direction:column; gap:12px; }
+            }
+            .ss-batch-card {
+                flex:1;
+                background:var(--stocklinker-surface-raised, #fff);
+                padding:14px;
+                border:1px solid var(--stocklinker-border, #cfd8dc);
+                border-radius:var(--stocklinker-radius-md, 6px);
+                box-shadow:var(--stocklinker-shadow-sm, none);
+            }
+            .ss-batch-card--all { border-left:4px solid var(--stocklinker-accent, #2196f3); }
+            .ss-batch-card--rem { border-left:4px solid var(--stocklinker-danger, #f44336); }
+            .ss-batch-card-head {
+                display:flex;
+                justify-content:space-between;
+                align-items:baseline;
+                gap:10px;
+                margin-bottom:10px;
+            }
+            .ss-batch-card-title {
+                font-size:14px;
+                font-weight:700;
+                color:var(--stocklinker-text, #1976d2);
+            }
+            .ss-batch-card-total--all {
+                font-size:13px;
+                font-weight:600;
+                color:var(--stocklinker-accent-soft-text, #1976d2);
+            }
+            .ss-batch-card-total--rem {
+                font-size:13px;
+                font-weight:600;
+                color:var(--stocklinker-danger-text, #d32f2f);
+            }
+            .ss-zone-grid { display:flex; gap:8px; }
+            .ss-zone-tile {
+                padding:8px 10px;
+                border-radius:var(--stocklinker-radius-sm, 6px);
+                min-width:56px;
+                text-align:center;
+                flex:1;
+                border:1px solid transparent;
+                transition:opacity var(--stocklinker-transition, .16s ease);
+            }
+            .ss-zone-tile--all {
+                background:var(--stocklinker-accent-soft, #e3f2fd);
+                border-color:var(--stocklinker-border-subtle, #90caf9);
+            }
+            .ss-zone-tile--all .ss-zone-name { color:var(--stocklinker-accent-soft-text, #1565c0); }
+            .ss-zone-tile--all .ss-zone-val { color:var(--stocklinker-text, #d32f2f); }
+            .ss-zone-tile--rem {
+                background:var(--stocklinker-danger-bg, #ffebee);
+                border-color:var(--stocklinker-border-subtle, #ef9a9a);
+            }
+            .ss-zone-tile--rem .ss-zone-name { color:var(--stocklinker-danger-text, #b71c1c); }
+            .ss-zone-tile--rem .ss-zone-val { color:var(--stocklinker-danger, #b71c1c); }
+            .ss-zone-tile--zero { opacity:.48; }
+            .ss-zone-name { font-size:11px; font-weight:700; letter-spacing:.02em; }
+            .ss-zone-val { font-size:18px; font-weight:800; line-height:1.25; margin-top:2px; }
+            .ss-summary-section {
+                margin-top:4px;
+                border-top:1px solid var(--stocklinker-border, #e0e0e0);
+                padding-top:14px;
+            }
+            .ss-summary-section-title--p3 {
+                font-size:15px;
+                font-weight:700;
+                color:var(--stocklinker-success-text, #2e7d32);
+                margin-bottom:10px;
+            }
+            .ss-summary-section-title--workers {
+                font-size:15px;
+                font-weight:700;
+                color:var(--stocklinker-accent-soft-text, #1565c0);
+                margin-bottom:8px;
+            }
+            .ss-summary-hint {
+                font-size:var(--stocklinker-font-size-sm, 13px);
+                color:var(--stocklinker-text-muted, #546e7a);
+                margin:0 0 12px;
+            }
+            .ss-summary-empty {
+                font-size:14px;
+                color:var(--stocklinker-text-muted, #546e7a);
+            }
+            .ss-summary-warning {
+                font-size:13px;
+                color:var(--stocklinker-warning-text, #9a5300);
+                margin:10px 0 0;
+            }
+            .ss-summary-list { display:flex; flex-direction:column; gap:8px; }
+            .ss-p3-row {
+                background:var(--stocklinker-success-bg, #e8f5e9);
+                padding:8px 12px;
+                border-radius:var(--stocklinker-radius-sm, 6px);
+                border:1px solid var(--stocklinker-border-subtle, #81c784);
+                font-size:14px;
+                color:var(--stocklinker-success-text, #1b5e20);
+                overflow-wrap:anywhere;
+            }
+            .ss-worker-total {
+                background:var(--stocklinker-accent-soft, #e3f2fd);
+                padding:8px 12px;
+                border-radius:var(--stocklinker-radius-sm, 6px);
+                border:1px solid var(--stocklinker-border-subtle, #90caf9);
+                font-size:14px;
+                color:var(--stocklinker-accent-soft-text, #0d47a1);
+                overflow-wrap:anywhere;
+            }
+        `);
         const indicator = document.createElement('div');
         indicator.id = 'ss-suite-batch-indicator';
         indicator.style.cssText = [
             'position:fixed',
             'bottom:10px',
             'right:10px',
-            'width:15px',
-            'height:15px',
+            'width:14px',
+            'height:14px',
             'border-radius:50%',
+            'border:2px solid var(--stocklinker-surface, #fff)',
+            'box-shadow:var(--stocklinker-shadow-sm, 0 0 5px rgba(0,0,0,.25))',
             'background:#ffeb3b',
             'z-index:999999'
         ].join(';');
@@ -475,8 +726,20 @@
             let domTotal = 0;
             const listContainer = document.querySelector(SELECTORS.batchList) ||
                 document.querySelector('.main-container') || document.body;
+            const linkerRows = document.querySelectorAll('app-batch-list tr[data-testid="batch-row"]');
 
-            if (listContainer.innerText) {
+            if (linkerRows.length > 0) {
+                linkerRows.forEach(row => {
+                    const cells = row.querySelectorAll('td');
+                    const prodText = (cells[1]?.textContent || '').trim();
+                    const slashMatch = prodText.match(/^\d+\s*\/\s*(\d+)/);
+                    const singleMatch = prodText.match(/^(\d+)/);
+                    const count = slashMatch
+                        ? Number.parseInt(slashMatch[1], 10)
+                        : (singleMatch ? Number.parseInt(singleMatch[1], 10) : 0);
+                    if (Number.isFinite(count)) domTotal += count;
+                });
+            } else if (listContainer.innerText) {
                 const blocks = listContainer.innerText
                     .split(/[\n\t]+/)
                     .map(text => text.trim())
@@ -501,17 +764,6 @@
             if (!summary) {
                 summary = document.createElement('span');
                 summary.id = 'stocksell-sumy-batchy';
-                summary.style.cssText = [
-                    'margin-left:12px',
-                    'padding:3px 8px',
-                    'background:#fff3e0',
-                    'border:1px solid #ffb74d',
-                    'border-radius:5px',
-                    'color:#e65100',
-                    'font-weight:bold',
-                    'font-size:15px',
-                    'vertical-align:middle'
-                ].join(';');
                 heading.appendChild(summary);
             }
 
@@ -521,6 +773,18 @@
 
         function getSkippedBatchesFromDom() {
             const skipped = new Set();
+            const linkerRows = document.querySelectorAll('app-batch-list tr[data-testid="batch-row"]');
+            if (linkerRows.length > 0) {
+                linkerRows.forEach(row => {
+                    const cells = row.querySelectorAll('td');
+                    const match = (cells[0]?.textContent || '').trim().match(/^Batch\s+(\d+)$/i);
+                    const statusText = (cells[5]?.textContent || '').trim().toLowerCase();
+                    if (match && (statusText === 'zakonczony' || statusText === 'zakończony' || statusText === 'pakowanie')) {
+                        skipped.add(match[1]);
+                    }
+                });
+                return skipped;
+            }
             const listContainer = document.querySelector(SELECTORS.batchList) ||
                 document.querySelector('.main-container') || document.body;
             if (!listContainer.innerText) return skipped;
@@ -559,37 +823,36 @@
         function appendWorkerTotals(container, totals) {
             const section = document.createElement('section');
             section.id = 'stocksell-worker-totals';
-            section.style.cssText = 'border-top:2px solid #e0e0e0;padding-top:15px;';
+            section.className = 'ss-summary-section';
             const heading = document.createElement('div');
+            heading.className = 'ss-summary-section-title--workers';
             heading.textContent = '👥 Zebrane łącznie — wszystkie piętra:';
-            heading.style.cssText = 'font-size:16px;font-weight:bold;color:#1565c0;margin-bottom:10px;';
             section.appendChild(heading);
 
             const hint = document.createElement('p');
-            hint.style.cssText = 'font-size:13px;color:#546e7a;margin:0 0 12px;';
+            hint.className = 'ss-summary-hint';
             hint.textContent = 'Na podstawie pobranego CSV, bez batchy nierozpoczętych. Batch liczony raz na osobę, jeśli zebrała w nim produkty, również gdy zbierała na kilku piętrach. Produkty: liczba pozycji oznaczonych jako spickowane.';
             section.appendChild(hint);
 
             if (totals.missingColumns.length) {
                 const warning = document.createElement('div');
+                warning.className = 'ss-summary-warning';
                 warning.textContent = `Nie można obliczyć podsumowania: w CSV brakuje kolumn: ${totals.missingColumns.join(', ')}.`;
-                warning.style.color = '#9a5300';
                 section.appendChild(warning);
             } else {
                 const workers = Array.from(totals.workers.values()).sort((a, b) =>
                     a.products - b.products || a.email.localeCompare(b.email, 'pl'));
                 if (!workers.length) {
                     const empty = document.createElement('div');
+                    empty.className = 'ss-summary-empty';
                     empty.textContent = 'Brak spickowanych produktów z przypisaną osobą i batchem w tym CSV.';
-                    empty.style.color = '#546e7a';
                     section.appendChild(empty);
                 } else {
                     const list = document.createElement('div');
-                    list.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+                    list.className = 'ss-summary-list';
                     for (const worker of workers) {
                         const row = document.createElement('div');
                         row.className = 'ss-worker-total';
-                        row.style.cssText = 'background:#e3f2fd;padding:8px 12px;border-radius:6px;border:1px solid #90caf9;font-size:14px;color:#0d47a1;overflow-wrap:anywhere;';
                         const name = document.createElement('strong');
                         name.className = 'ss-worker-email';
                         name.textContent = worker.email;
@@ -606,8 +869,7 @@
                 }
                 if (totals.unassigned || totals.unknownStates) {
                     const warning = document.createElement('p');
-                    warning.className = 'ss-worker-totals-warning';
-                    warning.style.cssText = 'font-size:13px;color:#9a5300;margin:10px 0 0;';
+                    warning.className = 'ss-worker-totals-warning ss-summary-warning';
                     warning.textContent = `Nie doliczono: ${totals.unassigned} spickowanych pozycji bez osoby lub batcha; ${totals.unknownStates} pozycji z nierozpoznanym lub pustym stanem.`;
                     section.appendChild(warning);
                 }
@@ -618,22 +880,15 @@
         function renderBatchSummary(grouped, remainingByBatchAndZone, p3BatchesPerWorker, workerTotals) {
             let container = document.getElementById('stocksell-strefy-summary');
             if (!container) {
-                const card = document.querySelector('app-batch-list mat-card');
+                const linkerCards = Array.from(document.querySelectorAll('app-batch-list .stocklinker-card'));
+                const card = document.querySelector('app-batch-list mat-card')
+                    || linkerCards[linkerCards.length - 1]
+                    || document.querySelector('app-batch-list section.room')
+                    || document.querySelector('app-batch-list');
                 if (!card) return;
 
                 container = document.createElement('div');
                 container.id = 'stocksell-strefy-summary';
-                container.style.cssText = [
-                    'margin-top:40px',
-                    'padding:15px 20px',
-                    'background:#f8f9fa',
-                    'border:1px solid #dee2e6',
-                    'border-top:3px solid #4caf50',
-                    'border-radius:8px',
-                    'display:flex',
-                    'flex-direction:column',
-                    'gap:20px'
-                ].join(';');
                 card.appendChild(container);
             }
 
@@ -641,11 +896,11 @@
                 .sort((a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10));
 
             let html = `
-                <div style="display:flex;gap:20px;font-size:16px;font-weight:bold;margin-bottom:-5px;border-bottom:2px solid #e0e0e0;padding-bottom:5px">
-                    <div style="flex:1;color:#455a64">📊 Rozbicie na strefy (wszystkie aktywne)</div>
-                    <div style="flex:1;color:#d32f2f">⏳ Ilość do zebrania (Nie spickowane)</div>
+                <div class="ss-summary-header">
+                    <div class="ss-summary-col-all">📊 Rozbicie na strefy (wszystkie aktywne)</div>
+                    <div class="ss-summary-col-rem">⏳ Ilość do zebrania (Nie spickowane)</div>
                 </div>
-                <div style="display:flex;flex-direction:column;gap:15px">`;
+                <div class="ss-summary-rows">`;
 
             for (const batch of sortedBatches) {
                 const total = Object.values(grouped[batch]).reduce((sum, value) => sum + value, 0);
@@ -653,37 +908,37 @@
                     .reduce((sum, value) => sum + value, 0);
 
                 html += `
-                    <div style="display:flex;gap:20px;width:100%">
-                        <div style="flex:1;background:#fff;padding:12px;border:1px solid #cfd8dc;border-radius:6px">
-                            <div style="display:flex;justify-content:space-between;margin-bottom:10px">
-                                <div style="font-size:14px;font-weight:bold;color:#1976d2">📦 Batch ${batch}</div>
-                                <div style="font-size:13px;color:#1976d2;font-weight:bold">Łącznie produktów w batchu: ${total} szt.</div>
+                    <div class="ss-batch-pair">
+                        <div class="ss-batch-card ss-batch-card--all">
+                            <div class="ss-batch-card-head">
+                                <div class="ss-batch-card-title">📦 Batch ${batch}</div>
+                                <div class="ss-batch-card-total--all">Łącznie produktów w batchu: ${total} szt.</div>
                             </div>
-                            <div style="display:flex;gap:10px">`;
+                            <div class="ss-zone-grid">`;
 
                 for (const [zone, count] of Object.entries(grouped[batch])) {
                     html += `
-                        <div style="background:#e3f2fd;padding:8px 16px;border-radius:6px;border:1px solid #2196f3;min-width:60px;text-align:center;flex:1">
-                            <div style="font-size:11px;font-weight:600">${zone}</div>
-                            <div style="font-size:18px;font-weight:bold;color:#d32f2f">${count}</div>
+                        <div class="ss-zone-tile ss-zone-tile--all${count === 0 ? ' ss-zone-tile--zero' : ''}">
+                            <div class="ss-zone-name">${zone}</div>
+                            <div class="ss-zone-val">${count}</div>
                         </div>`;
                 }
 
                 html += `
                             </div>
                         </div>
-                        <div style="flex:1;background:#ffebee;padding:12px;border:1px solid #f44336;border-radius:6px">
-                            <div style="display:flex;justify-content:space-between;margin-bottom:10px">
-                                <div style="font-size:14px;font-weight:bold;color:#1976d2">📦 Batch ${batch}</div>
-                                <div style="font-size:13px;color:#d32f2f;font-weight:bold">Łącznie do zebrania zostało: ${remaining} szt.</div>
+                        <div class="ss-batch-card ss-batch-card--rem">
+                            <div class="ss-batch-card-head">
+                                <div class="ss-batch-card-title">📦 Batch ${batch}</div>
+                                <div class="ss-batch-card-total--rem">Łącznie do zebrania zostało: ${remaining} szt.</div>
                             </div>
-                            <div style="display:flex;gap:10px">`;
+                            <div class="ss-zone-grid">`;
 
                 for (const [zone, count] of Object.entries(remainingByBatchAndZone[batch])) {
                     html += `
-                        <div style="background:#ffcdd2;padding:8px 16px;border-radius:6px;border:1px solid #f44336;min-width:60px;text-align:center;flex:1">
-                            <div style="font-size:11px;font-weight:600">${zone}</div>
-                            <div style="font-size:18px;font-weight:bold;color:#b71c1c">${count}</div>
+                        <div class="ss-zone-tile ss-zone-tile--rem${count === 0 ? ' ss-zone-tile--zero' : ''}">
+                            <div class="ss-zone-name">${zone}</div>
+                            <div class="ss-zone-val">${count}</div>
                         </div>`;
                 }
 
@@ -692,18 +947,18 @@
 
             html += `
                 </div>
-                <div style="margin-top:15px;border-top:2px solid #e0e0e0;padding-top:15px">
-                    <div style="font-size:16px;font-weight:bold;color:#2e7d32;margin-bottom:10px">🎯 Zebrane batche na P3:</div>
-                    <div style="display:flex;flex-direction:column;gap:8px">`;
+                <div class="ss-summary-section">
+                    <div class="ss-summary-section-title--p3">🎯 Zebrane batche na P3:</div>
+                    <div class="ss-summary-list">`;
 
             const workers = Object.keys(p3BatchesPerWorker || {});
             if (!workers.length) {
-                html += '<div style="font-size:14px;color:#546e7a">Brak zebranych batchy na P3.</div>';
+                html += '<div class="ss-summary-empty">Brak zebranych batchy na P3.</div>';
             } else {
                 for (const email of workers) {
                     const count = p3BatchesPerWorker[email].size;
                     html += `
-                        <div style="background:#e8f5e9;padding:8px 12px;border-radius:6px;border:1px solid #81c784;font-size:14px;color:#1b5e20">
+                        <div class="ss-p3-row">
                             <strong>${email}</strong> - ${count} ${getBatchWord(count)}
                         </div>`;
                 }
@@ -763,11 +1018,11 @@
             const headers = rows[0]
                 .map(header => header.trim().replace(/["']/g, '').toLowerCase());
 
-            const zoneIndex = headers.findIndex(header => header.includes('strefy') || header.includes('strefa'));
-            const batchIndex = headers.findIndex(header => header.includes('numer batcha') || header.includes('batch'));
+            const zoneIndex = headers.findIndex(header => header.includes('strefy') || header.includes('strefa') || header.includes('zone'));
+            const batchIndex = headers.findIndex(header => header.includes('numer batcha') || header.includes('batch') || header.includes('partia'));
             const statusIndex = headers.findIndex(header => header.includes('status'));
-            const stateIndex = headers.findIndex(header => header.includes('stan'));
-            const emailIndex = headers.findIndex(header => header.includes('email'));
+            const stateIndex = headers.findIndex(header => header.includes('stan') || header.includes('state'));
+            const emailIndex = headers.findIndex(header => header.includes('email') || header.includes('e-mail') || header.includes('picker') || header.includes('użytkownik') || header.includes('uzytkownik'));
 
             if (zoneIndex === -1 || batchIndex === -1) return false;
 
@@ -865,11 +1120,10 @@
                 status = document.createElement('div');
                 status.id = 'ss-batch-csv-status';
                 status.setAttribute('role', 'status');
-                status.style.cssText = 'font-size:13px;margin-top:8px;';
                 button.parentNode.appendChild(status);
             }
             status.textContent = message;
-            status.style.color = failed ? '#b71c1c' : '#2e7d32';
+            status.classList.toggle('ss-is-error', !!failed);
         }
 
         const csvReaders = new Set();
@@ -903,7 +1157,18 @@
             reader.onload = () => {
                 if (!isBatchPage()) return;
                 try {
-                    if (analyzeCsv(reader.result)) {
+                    let decoded = '';
+                    if (reader.result instanceof ArrayBuffer) {
+                        const bytes = new Uint8Array(reader.result);
+                        try {
+                            decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+                        } catch {
+                            decoded = new TextDecoder('windows-1250').decode(bytes);
+                        }
+                    } else {
+                        decoded = String(reader.result || '');
+                    }
+                    if (analyzeCsv(decoded)) {
                         showCsvImportStatus('CSV przeliczony. Podsumowanie znajduje się pod listą batchy.');
                     } else {
                         reportFailure();
@@ -914,7 +1179,7 @@
                 }
             };
             reader.onerror = reportFailure;
-            reader.readAsText(blob, 'Windows-1250');
+            reader.readAsArrayBuffer(blob);
         }
 
         function installCsvDownloadHook() {
@@ -954,7 +1219,7 @@
             updateBatchHeading();
             if (document.getElementById('btn-awaryjny-csv')) return;
 
-            const csvButton = findButtonByText('CSV');
+            const csvButton = document.querySelector('[data-testid="batches-csv"]') || findButtonByText('CSV');
             if (!csvButton) return;
 
             const input = document.createElement('input');
@@ -972,18 +1237,6 @@
             button.id = 'btn-awaryjny-csv';
             button.type = 'button';
             button.textContent = '📂 Przelicz pobrany plik';
-            button.style.cssText = [
-                'margin-left:15px',
-                'padding:0 16px',
-                'height:36px',
-                'background:#ff9800',
-                'color:#fff',
-                'border:none',
-                'border-radius:4px',
-                'cursor:pointer',
-                'font-weight:bold',
-                'box-shadow:0 3px 1px -2px rgba(0,0,0,.2),0 2px 2px 0 rgba(0,0,0,.14),0 1px 5px 0 rgba(0,0,0,.12)'
-            ].join(';');
             button.addEventListener('click', () => input.click());
 
             csvButton.parentNode.insertBefore(button, csvButton.nextSibling);
@@ -1001,7 +1254,7 @@
             installCsvDownloadHook();
 
             const batchList = document.querySelector(SELECTORS.batchList);
-            const csvButton = findButtonByText('CSV');
+            const csvButton = document.querySelector('[data-testid="batches-csv"]') || findButtonByText('CSV');
             if (!batchList || !csvButton) {
                 indicator.style.backgroundColor = '#ffeb3b';
                 indicator.title = 'Oczekiwanie na widok batchy.';
@@ -1023,13 +1276,15 @@
     // ---------------------------------------------------------------------
     (function betterBatchBoxesModule() {
         GM_addStyle(`
-            html.ss-suite-boxes-active .grid {
+            html.ss-suite-boxes-active .grid,
+            html.ss-suite-boxes-active .desk__grid {
                 display:grid !important;
                 grid-template-columns:repeat(auto-fill,78px) !important;
                 gap:12px !important;
                 justify-content:start !important;
             }
-            html.ss-suite-boxes-active .box {
+            html.ss-suite-boxes-active .box,
+            html.ss-suite-boxes-active .desk__tile {
                 width:78px !important;
                 height:78px !important;
                 min-width:78px !important;
@@ -1040,17 +1295,20 @@
                 align-items:center !important;
                 padding:15px 4px 4px !important;
                 box-sizing:border-box !important;
-                border-radius:8px !important;
+                border-radius:var(--stocklinker-radius-sm, 8px) !important;
                 position:relative !important;
                 transition:transform .15s ease !important;
             }
-            html.ss-suite-boxes-active .box:hover { transform:scale(1.05); }
-            html.ss-suite-boxes-active .box.ss-suite-wide-box {
+            html.ss-suite-boxes-active .box:hover,
+            html.ss-suite-boxes-active .desk__tile:hover { transform:scale(1.05); }
+            html.ss-suite-boxes-active .box.ss-suite-wide-box,
+            html.ss-suite-boxes-active .desk__tile.ss-suite-wide-box {
                 grid-column:span 2 !important;
                 width:168px !important;
                 min-width:168px !important;
             }
-            html.ss-suite-boxes-active .courier-tag {
+            html.ss-suite-boxes-active .courier-tag,
+            html.ss-suite-boxes-active .desk__tile-courier {
                 position:absolute !important;
                 top:3px !important;
                 right:3px !important;
@@ -1058,7 +1316,8 @@
                 font-weight:900 !important;
                 padding:2px 6px !important;
                 border-radius:5px !important;
-                background:rgba(0,0,0,.30) !important;
+                background:rgba(0,0,0,.35) !important;
+                color:#fff !important;
                 line-height:1 !important;
                 z-index:5 !important;
                 letter-spacing:.5px !important;
@@ -1066,7 +1325,8 @@
                 min-width:24px !important;
                 text-align:center !important;
             }
-            html.ss-suite-boxes-active .order-name {
+            html.ss-suite-boxes-active .order-name,
+            html.ss-suite-boxes-active .desk__tile-name {
                 line-height:1 !important;
                 text-align:center !important;
                 display:flex !important;
@@ -1075,6 +1335,17 @@
                 justify-content:center !important;
                 width:100% !important;
                 height:100% !important;
+            }
+            html.ss-suite-boxes-active .desk__tile-name.ss-suite-styled {
+                font-size:0 !important;
+                line-height:0 !important;
+            }
+            html.ss-suite-boxes-active .ss-suite-box-render {
+                display:flex !important;
+                flex-direction:column !important;
+                align-items:center !important;
+                justify-content:center !important;
+                width:100% !important;
             }
             html.ss-suite-boxes-active .batch-prefix {
                 font-weight:900 !important;
@@ -1099,26 +1370,65 @@
             html.ss-suite-boxes-active .batch-suffix-normal { font-size:34px !important;letter-spacing:1px !important; }
             html.ss-suite-boxes-active .batch-suffix-medium { font-size:24px !important;letter-spacing:.5px !important; }
             html.ss-suite-boxes-active .batch-suffix-small { font-size:16px !important;letter-spacing:0 !important; }
-            html.ss-suite-boxes-active .box:not([style*="rgb(255, 204, 0)"]) .batch-suffix {
+            html.ss-suite-boxes-active .box:not([style*="rgb(255, 204, 0)"]) .batch-suffix,
+            html.ss-suite-boxes-active .desk__tile:not([style*="rgb(255, 204, 0)"]):not([style*="rgb(34, 34, 34)"]) .batch-suffix {
                 color:#fff !important;
                 text-shadow:-1px -1px 0 #000,1px -1px 0 #000,-1px 1px 0 #000,1px 1px 0 #000 !important;
             }
         `);
 
         function stylizeBatches() {
-            const labels = document.querySelectorAll('.order-name');
+            const labels = document.querySelectorAll('.order-name, .desk__tile-name');
             document.documentElement.classList.toggle('ss-suite-boxes-active', labels.length > 0);
 
             labels.forEach(label => {
-                if (label.querySelector('.batch-prefix')) return;
+                const isLinker = label.classList.contains('desk__tile-name');
+                if (!isLinker) {
+                    if (label.querySelector('.batch-prefix')) return;
 
-                const text = label.textContent.replace(/\s+/g, ' ').trim();
-                const match = text.match(/^(Batch\s+\d+\s+)(.+)$/i);
-                if (!match) return;
+                    const text = label.textContent.replace(/\s+/g, ' ').trim();
+                    const match = text.match(/^(Batch\s+\d+\s+)(.+)$/i);
+                    if (!match) return;
 
-                const prefixText = match[1].trim();
-                const suffixText = match[2].trim();
-                const itemCount = suffixText.split(' ').length;
+                    const prefixText = match[1].trim();
+                    const suffixText = match[2].trim();
+                    const itemCount = suffixText.split(' ').length;
+
+                    let mode = 'normal';
+                    if (itemCount === 2 || (itemCount === 1 && suffixText.length >= 5)) {
+                        mode = 'medium';
+                    } else if (itemCount >= 3) {
+                        mode = 'small';
+                    }
+
+                    const prefix = document.createElement('span');
+                    prefix.className = `batch-prefix batch-prefix-${mode}`;
+                    prefix.textContent = prefixText;
+
+                    const suffix = document.createElement('span');
+                    suffix.className = `batch-suffix batch-suffix-${mode}`;
+                    suffix.textContent = suffixText;
+
+                    label.replaceChildren(prefix, suffix);
+                    label.closest('.box')?.classList.toggle('ss-suite-wide-box', mode !== 'normal');
+                    return;
+                }
+
+                // StockLinker: zachowujemy oryginalne węzły tekstowe Angulara, żeby nie psuć aktualizacji widoku.
+                const rawText = Array.from(label.childNodes)
+                    .filter(node => node.nodeType === Node.TEXT_NODE)
+                    .map(node => node.textContent)
+                    .join(' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                if (!rawText) return;
+                if (label.dataset.ssRenderedText === rawText && label.querySelector('.ss-suite-box-render')) return;
+
+                const match = rawText.match(/^(Batch\s+\d+)\s+(.+)$/i);
+                const prefixText = match ? match[1].trim() : '';
+                const suffixText = (match ? match[2] : rawText).trim();
+                if (!suffixText) return;
+                const itemCount = suffixText.split(/\s+/).length;
 
                 let mode = 'normal';
                 if (itemCount === 2 || (itemCount === 1 && suffixText.length >= 5)) {
@@ -1127,16 +1437,27 @@
                     mode = 'small';
                 }
 
-                const prefix = document.createElement('span');
-                prefix.className = `batch-prefix batch-prefix-${mode}`;
-                prefix.textContent = prefixText;
-
+                let renderWrap = label.querySelector('.ss-suite-box-render');
+                if (!renderWrap) {
+                    renderWrap = document.createElement('span');
+                    renderWrap.className = 'ss-suite-box-render';
+                    label.appendChild(renderWrap);
+                }
+                const nodes = [];
+                if (prefixText) {
+                    const prefix = document.createElement('span');
+                    prefix.className = `batch-prefix batch-prefix-${mode}`;
+                    prefix.textContent = prefixText;
+                    nodes.push(prefix);
+                }
                 const suffix = document.createElement('span');
                 suffix.className = `batch-suffix batch-suffix-${mode}`;
                 suffix.textContent = suffixText;
-
-                label.replaceChildren(prefix, suffix);
-                label.closest('.box')?.classList.toggle('ss-suite-wide-box', mode !== 'normal');
+                nodes.push(suffix);
+                renderWrap.replaceChildren(...nodes);
+                label.classList.add('ss-suite-styled');
+                label.dataset.ssRenderedText = rawText;
+                label.closest('.desk__tile')?.classList.toggle('ss-suite-wide-box', mode !== 'normal');
             });
         }
 
@@ -1151,7 +1472,7 @@
         });
 
         stylizeBatches();
-        observer.observe(document.body, { childList: true, subtree: true });
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     })();
 
     // ---------------------------------------------------------------------
@@ -1175,18 +1496,23 @@
                 display:block !important;
                 width:100% !important;
                 margin:6px 0 12px !important;
-                color:#d32f2f !important;
-                font-family:Roboto,Arial,sans-serif !important;
+                color:var(--stocklinker-danger, #d32f2f) !important;
+                font-family:var(--stocklinker-font, Roboto, Arial, sans-serif) !important;
                 font-size:16px !important;
                 font-weight:700 !important;
                 line-height:1.35 !important;
                 text-align:center !important;
                 letter-spacing:.3px !important;
             }
+            app-packing-desk #${WARNING_ID} {
+                color:var(--stocklinker-danger, #ff4d4f) !important;
+                text-align:left !important;
+                margin:4px 0 8px !important;
+            }
         `);
 
         function isPackingView() {
-            return /^\/packing\/batch\/packing(?:-singles)?\/?$/.test(location.pathname);
+            return /^\/(?:packing\/batch\/packing(?:-singles)?|pakownia\/pakowanie-(?:wielosztuk|jednosztuk))\/?$/.test(location.pathname);
         }
 
         function isPackingHeadingText(text) {
@@ -1349,8 +1675,8 @@
             button.title = 'Drukuj pełne miejsca magazynowe';
             button.setAttribute('aria-label', menu ? 'Drukuj listę miejsc magazynowych' : 'Drukuj miejsca magazynowe');
             button.style.cssText = menu
-                ? 'display:block;width:calc(100% - 16px);margin:8px;padding:8px;background:#2b2d30;color:#fff;border:1px solid #555;border-radius:4px;cursor:pointer;font-weight:bold;'
-                : 'display:inline-block;margin-left:8px;padding:2px 4px;background:#e0e0e0;color:#222;border:1px solid #ccc;border-radius:4px;cursor:pointer;font-size:16px;';
+                ? 'display:block;width:calc(100% - 16px);margin:8px;padding:8px 12px;background:var(--stocklinker-accent, #2b2d30);color:var(--stocklinker-accent-text, #fff);border:1px solid var(--stocklinker-border, #555);border-radius:var(--stocklinker-radius-sm, 4px);cursor:pointer;font-weight:700;'
+                : 'display:inline-block;margin-left:8px;padding:2px 6px;background:var(--stocklinker-surface-sunken, #e0e0e0);color:var(--stocklinker-text, #222);border:1px solid var(--stocklinker-border, #ccc);border-radius:var(--stocklinker-radius-sm, 4px);cursor:pointer;font-size:16px;';
             button.addEventListener('click', event => {
                 event.preventDefault();
                 event.stopPropagation();
@@ -1390,28 +1716,31 @@
         const renderedLists = new Set();
 
         GM_addStyle(`
-            #ss-unpacked-panel{background:#f8f9fa;border:1px solid #dee2e6;border-left:4px solid #f44336;border-radius:4px;padding:15px;margin-bottom:15px}
-            .ss-panel-title{font-weight:bold;margin-bottom:10px}
-            .ss-batch-buttons{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px}
-            .ss-batch-btn{background:#1976d2;color:#fff;border:none;padding:8px 16px;border-radius:20px;cursor:pointer}
-            .ss-batch-btn:hover{opacity:.9}
-            .ss-batch-btn.active{background:#0d47a1}
-            .ss-batch-btn.disabled{background:#9e9e9e;cursor:default}
-            .ss-batch-content{display:none;border:1px solid #bbdefb;background:#fff;padding:10px;margin-bottom:10px;contain:layout}
-            .ss-item-row{padding:6px 0;border-bottom:1px solid #eee}
-            .ss-order{color:#d32f2f;font-weight:bold;cursor:pointer}
-            .ss-table-link{color:#1976d2;font-weight:bold;cursor:pointer}
-            #ss-manual-trigger{background:#4caf50;margin:0;display:block;font-weight:bold}
-            #ss-unmatched-trigger{background:#7b1fa2;margin:0;display:block;font-weight:bold}
-            .ss-log-trigger-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;margin-bottom:15px}
-            .ss-log-trigger-hint{color:#555;font-size:13px;line-height:1.4}
-            #ss-unmatched-panel{background:#faf5ff;border:1px solid #e1bee7;border-left:4px solid #7b1fa2;border-radius:4px;padding:15px;margin-bottom:15px}
-            #ss-unmatched-panel .ss-unmatched-hint{font-size:13px;color:#555;margin:0 0 12px}
-            #ss-unmatched-panel .ss-unmatched-warning{color:#9a5300;font-weight:bold}
-            #ss-unpacked-panel .ss-unpacked-product,#ss-unmatched-panel .ss-unmatched-product{display:inline;font-weight:bold;overflow-wrap:anywhere}
-            #ss-unmatched-panel .ss-unmatched-box{margin-top:4px;font-weight:bold;color:#4a148c}
+            #ss-unpacked-panel{background:var(--stocklinker-surface, #f8f9fa);color:var(--stocklinker-text, #1a1a1a);border:1px solid var(--stocklinker-border, #dee2e6);border-left:4px solid var(--stocklinker-danger, #f44336);border-radius:var(--stocklinker-radius-md, 4px);padding:16px;margin-bottom:15px;box-shadow:var(--stocklinker-shadow-sm, none);font-family:var(--stocklinker-font, inherit)}
+            .ss-panel-title{font-weight:700;margin-bottom:10px;color:var(--stocklinker-text, inherit)}
+            .ss-batch-buttons{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+            .ss-batch-btn{background:var(--stocklinker-accent-soft, #1976d2);color:var(--stocklinker-accent-soft-text, #fff);border:1px solid transparent;padding:8px 16px;border-radius:var(--stocklinker-radius-pill, 20px);cursor:pointer;font-family:var(--stocklinker-font, inherit);font-weight:600;transition:background var(--stocklinker-transition, .16s ease), box-shadow var(--stocklinker-transition, .16s ease)}
+            .ss-batch-btn:hover{box-shadow:var(--stocklinker-shadow-sm, none);opacity:.92}
+            .ss-batch-btn.active{background:var(--stocklinker-accent, #0d47a1);color:var(--stocklinker-accent-text, #fff)}
+            .ss-batch-btn.disabled{background:var(--stocklinker-surface-sunken, #9e9e9e);color:var(--stocklinker-text-muted, #fff);cursor:default;opacity:.65}
+            .ss-batch-content{display:none;border:1px solid var(--stocklinker-border, #bbdefb);border-radius:var(--stocklinker-radius-sm, 4px);background:var(--stocklinker-surface-sunken, #fff);color:var(--stocklinker-text, #1a1a1a);padding:12px;margin-bottom:10px;contain:layout}
+            .ss-item-row{padding:7px 0;border-bottom:1px solid var(--stocklinker-border-subtle, #eee)}
+            .ss-item-row:last-child{border-bottom:none}
+            .ss-order{color:var(--stocklinker-danger, #d32f2f);font-weight:700;cursor:pointer}
+            .ss-table-link{color:var(--stocklinker-accent, #1976d2);font-weight:700;cursor:pointer}
+            #ss-manual-trigger{background:var(--stocklinker-accent, #4caf50);color:var(--stocklinker-accent-text, #fff);border-radius:var(--stocklinker-radius-md, 20px);min-height:var(--stocklinker-tap-target, 36px);margin:0;display:inline-flex;align-items:center;font-weight:700;box-shadow:var(--stocklinker-shadow-sm, none)}
+            #ss-manual-trigger:hover{background:var(--stocklinker-brand-600, #43a047);box-shadow:var(--stocklinker-shadow-md, none)}
+            #ss-unmatched-trigger{background:var(--stocklinker-accent-soft, #7b1fa2);color:var(--stocklinker-accent-soft-text, #fff);border:1px solid var(--stocklinker-border, transparent);border-radius:var(--stocklinker-radius-md, 20px);min-height:var(--stocklinker-tap-target, 36px);margin:0;display:inline-flex;align-items:center;font-weight:700}
+            #ss-unmatched-trigger:hover{box-shadow:var(--stocklinker-shadow-sm, none)}
+            .ss-log-trigger-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin-bottom:15px}
+            .ss-log-trigger-hint{color:var(--stocklinker-text-muted, #555);font-size:var(--stocklinker-font-size-sm, 13px);line-height:1.4}
+            #ss-unmatched-panel{background:var(--stocklinker-surface, #faf5ff);color:var(--stocklinker-text, #1a1a1a);border:1px solid var(--stocklinker-border, #e1bee7);border-left:4px solid var(--stocklinker-accent, #7b1fa2);border-radius:var(--stocklinker-radius-md, 4px);padding:16px;margin-bottom:15px;box-shadow:var(--stocklinker-shadow-sm, none);font-family:var(--stocklinker-font, inherit)}
+            #ss-unmatched-panel .ss-unmatched-hint{font-size:var(--stocklinker-font-size-sm, 13px);color:var(--stocklinker-text-muted, #555);margin:0 0 12px}
+            #ss-unmatched-panel .ss-unmatched-warning{color:var(--stocklinker-warning-text, #9a5300);font-weight:700}
+            #ss-unpacked-panel .ss-unpacked-product,#ss-unmatched-panel .ss-unmatched-product{display:inline;font-weight:700;overflow-wrap:anywhere}
+            #ss-unmatched-panel .ss-unmatched-box{margin-top:4px;font-weight:700;color:var(--stocklinker-accent-soft-text, #4a148c)}
             #ss-unmatched-panel .ss-unmatched-more{margin-top:10px}
-            #ss-unmatched-panel .ss-order{background:none;border:0;padding:0;text-decoration:underline;font:inherit;font-weight:bold}
+            #ss-unmatched-panel .ss-order{background:none;border:0;padding:0;text-decoration:underline;font:inherit;font-weight:700}
         `);
 
         function openBaseLinker(order) {
@@ -1453,6 +1782,52 @@
             renderedLists.add(batch);
         }
 
+        function isLinkerLogsTable(table) {
+            return Boolean(table && table.matches('table[data-testid="warehouse-log-table"], .warehouse-log__table'));
+        }
+
+        function parseLinkerLogRow(row) {
+            const cells = row.querySelectorAll('td');
+            if (cells.length < 6) return null;
+            const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+            const kindBadge = cells[1].querySelector('.warehouse-log__kind');
+            const kindClasses = kindBadge ? Array.from(kindBadge.classList) : [];
+            const kindText = clean(kindBadge?.textContent || cells[1].textContent).toLowerCase();
+            let type = kindText;
+            if (kindClasses.includes('warehouse-log__kind--PICK') || kindText === 'kompletacja' || kindText === 'pick') {
+                type = 'pick';
+            } else if (kindClasses.includes('warehouse-log__kind--MATCH') || kindText === 'match') {
+                type = 'match';
+            } else if (kindClasses.includes('warehouse-log__kind--START_PACK') || kindText === 'start pakowania' || kindText.includes('start pack')) {
+                type = 'start pack';
+            }
+
+            const user = clean(cells[2].textContent) || 'System';
+            const placeEl = cells[3].querySelector('.warehouse-log__place');
+            const arrowEl = cells[3].querySelector('.warehouse-log__arrow');
+            const placeText = clean(placeEl?.textContent || '');
+            const arrowText = clean(arrowEl?.textContent || '').replace(/^→\s*/, '');
+            const element = type === 'match' ? (arrowText || placeText) : (placeText || arrowText);
+
+            const code = clean(cells[4].querySelector('.warehouse-log__place')?.textContent || '');
+            const mutedProductSpans = Array.from(cells[4].querySelectorAll('.warehouse-log__muted'))
+                .map(el => clean(el.textContent))
+                .filter(text => text && !/^partia\s+/i.test(text));
+            const name = mutedProductSpans[0] || '';
+
+            const orderCell = cells[5];
+            const orderDirect = clean(Array.from(orderCell.childNodes)
+                .filter(node => node.nodeType === Node.TEXT_NODE)
+                .map(node => node.textContent)
+                .join(' '));
+            const order = orderDirect.match(/^([1-9]\d*)$/)?.[1] || orderDirect;
+            const rawBatch = clean(orderCell.querySelector('.warehouse-log__muted')?.textContent || '');
+            const batchMatch = rawBatch.match(/^batch\s+(.+)$/i);
+            const batch = batchMatch ? `Batch ${batchMatch[1].trim()}` : rawBatch;
+
+            return { type, user, element, code, name, order, batch, orderCell };
+        }
+
         function renderLogsPanel() {
             const grouped = {};
             Object.values(productCache)
@@ -1462,7 +1837,7 @@
                     grouped[item.batch].push(item);
                 });
 
-            const table = document.querySelector('mat-table');
+            const table = document.querySelector(SELECTORS.logsTable);
             if (!table) return;
 
             let panel = document.getElementById('ss-unpacked-panel');
@@ -1521,6 +1896,49 @@
         function analyzeLogs() {
             const table = document.querySelector(SELECTORS.logsTable);
             if (!table) return;
+
+            if (isLinkerLogsTable(table)) {
+                table.querySelectorAll('tbody tr:not(.ss-scanned)').forEach(row => {
+                    const parsed = parseLinkerLogRow(row);
+                    if (!parsed || (!parsed.order && !parsed.code)) {
+                        row.classList.add('ss-scanned');
+                        return;
+                    }
+                    const order = parsed.order;
+                    const code = parsed.code || 'BRAK';
+                    const batch = parsed.batch || 'Brak batcha';
+                    const id = `${order}_${code}`;
+                    if (!productCache[id]) {
+                        productCache[id] = {
+                            hasPick: false,
+                            hasPack: false,
+                            batch,
+                            order,
+                            code,
+                            name: parsed.name,
+                            user: parsed.user,
+                            segment: parsed.element ? parsed.element.split('(')[0].trim() : 'Brak'
+                        };
+                    }
+                    if (!productCache[id].name && parsed.name) productCache[id].name = parsed.name;
+                    if (parsed.type === 'pick') productCache[id].hasPick = true;
+                    if (parsed.type.includes('start pack')) productCache[id].hasPack = true;
+
+                    if (order && /^\d+$/.test(order) && !parsed.orderCell.dataset.ssdone) {
+                        parsed.orderCell.dataset.ssdone = '1';
+                        parsed.orderCell.classList.add('ss-table-link');
+                        parsed.orderCell.title = 'Otwórz zamówienie w BaseLinker';
+                        parsed.orderCell.addEventListener('click', event => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            openBaseLinker(order);
+                        });
+                    }
+                    row.classList.add('ss-scanned');
+                });
+                renderLogsPanel();
+                return;
+            }
 
             table.querySelectorAll('mat-row.mat-row:not(.ss-scanned)').forEach(row => {
                 const typeColumn = row.querySelector('.mat-column-type');
@@ -1608,7 +2026,9 @@
                 resetLogsState();
                 analyzeLogs();
             });
-            insertLogTrigger(table, button, '- wybierz najpierw logi pick, start pack W i start pack J oraz dzisiejszą datę');
+            insertLogTrigger(table, button, isLinkerLogsTable(table)
+                ? '- wybierz najpierw zdarzenia Kompletacja i Start pakowania oraz dzisiejszą datę'
+                : '- wybierz najpierw logi pick, start pack W i start pack J oraz dzisiejszą datę');
         }
 
         function readUnmatchedLogs(table) {
@@ -1621,40 +2041,71 @@
             let matchRows = 0;
             const clean = value => (value || '').replace(/\s+/g, ' ').trim();
 
+            const linkerMode = isLinkerLogsTable(table);
             // Czytamy pełną aktualną tabelę przy każdym kliknięciu, także wiersze
             // wcześniej oznaczone przez analizę niespakowanych (.ss-scanned).
-            for (const row of table.querySelectorAll('mat-row, tr, .mat-row, .mat-mdc-row')) {
-                const type = clean(row.querySelector('.mat-column-type')?.textContent).toLowerCase();
-                if (type !== 'pick' && type !== 'match') continue;
-                loadedRows++;
-                const productText = clean(row.querySelector('.mat-column-product')?.textContent);
-                // Kod produktu w ostatnim nawiasie i numer zamówienia za nim.
-                // Brak numeru zamówienia nie może zostać pomylony z kodem produktu.
-                const identity = getLogProductIdentity(productText);
-                // Liczymy wpisy Pick całego zamówienia przed odfiltrowaniem Match.
-                // Dwie sztuki tego samego produktu mogą mieć dwa wpisy Pick.
-                if (type === 'pick' && identity) {
-                    const order = identity[2];
-                    picksPerOrder.set(order, (picksPerOrder.get(order) || 0) + 1);
-                }
-                const batchText = clean(row.querySelector('.batch-column, .mat-column-batch')?.textContent);
-                // Stara analiza dodaje " - numer zamówienia" do kolumny Batch.
-                const batch = batchText.replace(/\s+-\s+\d+\s*$/, '').trim();
-                if (!identity || !batch || /^(?:-|brak)$/i.test(batch)) {
-                    skippedRows++;
-                    continue;
+            const rowSelector = linkerMode ? 'tbody tr' : 'mat-row, tr, .mat-row, .mat-mdc-row';
+            for (const row of table.querySelectorAll(rowSelector)) {
+                let type = '';
+                let code = '';
+                let order = '';
+                let batch = '';
+                let element = '';
+                let user = 'Brak danych';
+                let productName = '';
+
+                if (linkerMode) {
+                    const parsed = parseLinkerLogRow(row);
+                    if (!parsed || (parsed.type !== 'pick' && parsed.type !== 'match')) continue;
+                    loadedRows++;
+                    type = parsed.type;
+                    if (type === 'pick' && parsed.order) {
+                        picksPerOrder.set(parsed.order, (picksPerOrder.get(parsed.order) || 0) + 1);
+                    }
+                    if (!parsed.code || !parsed.order || !parsed.batch || /^(?:-|brak)$/i.test(parsed.batch)) {
+                        skippedRows++;
+                        continue;
+                    }
+                    code = parsed.code;
+                    order = parsed.order;
+                    batch = parsed.batch;
+                    element = parsed.element;
+                    user = parsed.user || 'Brak danych';
+                    productName = parsed.name || `Produkt ${code}`;
+                } else {
+                    type = clean(row.querySelector('.mat-column-type')?.textContent).toLowerCase();
+                    if (type !== 'pick' && type !== 'match') continue;
+                    loadedRows++;
+                    const productText = clean(row.querySelector('.mat-column-product')?.textContent);
+                    // Kod produktu w ostatnim nawiasie i numer zamówienia za nim.
+                    // Brak numeru zamówienia nie może zostać pomylony z kodem produktu.
+                    const identity = getLogProductIdentity(productText);
+                    // Liczymy wpisy Pick całego zamówienia przed odfiltrowaniem Match.
+                    // Dwie sztuki tego samego produktu mogą mieć dwa wpisy Pick.
+                    if (type === 'pick' && identity) {
+                        picksPerOrder.set(identity[2], (picksPerOrder.get(identity[2]) || 0) + 1);
+                    }
+                    const batchText = clean(row.querySelector('.batch-column, .mat-column-batch')?.textContent);
+                    // Stara analiza dodaje " - numer zamówienia" do kolumny Batch.
+                    batch = batchText.replace(/\s+-\s+\d+\s*$/, '').trim();
+                    if (!identity || !batch || /^(?:-|brak)$/i.test(batch)) {
+                        skippedRows++;
+                        continue;
+                    }
+                    code = identity[1];
+                    order = identity[2];
+                    element = clean(row.querySelector('.mat-column-element')?.textContent);
+                    user = clean(row.querySelector('.mat-column-user')?.textContent) || 'Brak danych';
+                    productName = productText.slice(0, identity.index).trim() || `Produkt ${code}`;
                 }
 
-                const [, code, order] = identity;
                 const batchKey = batch.toLowerCase();
                 const orderKey = JSON.stringify([batchKey, order]);
                 const productKey = JSON.stringify([batchKey, order, code]);
-                const element = clean(row.querySelector('.mat-column-element')?.textContent);
-                const user = clean(row.querySelector('.mat-column-user')?.textContent) || 'Brak danych';
                 if (!products.has(productKey)) {
                     products.set(productKey, {
                         batch, batchKey, order, orderKey, code,
-                        name: productText.slice(0, identity.index).trim() || `Produkt ${code}`,
+                        name: productName,
                         hasPick: false, hasMatch: false,
                         pickUsers: new Set(), pickSegments: new Set()
                     });
@@ -1842,7 +2293,9 @@
                 const currentTable = document.querySelector(SELECTORS.logsTable);
                 if (currentTable) renderUnmatchedPanel(currentTable, readUnmatchedLogs(currentTable));
             });
-            insertLogTrigger(table, button, '- wybierz najpierw logi pick, match, start pack W i start pack J oraz dzisiejszą datę');
+            insertLogTrigger(table, button, isLinkerLogsTable(table)
+                ? '- wybierz najpierw zdarzenia Kompletacja i Match oraz dzisiejszą datę'
+                : '- wybierz najpierw logi pick, match, start pack W i start pack J oraz dzisiejszą datę');
         }
 
         function initLogsPage() {
@@ -1860,7 +2313,8 @@
     // MODUŁ 6: etykieta błędu zamówienia 100 x 150 mm z kodem Code 128
     // ---------------------------------------------------------------------
     (function orderErrorLabelModule() {
-        const LABEL_VERSION = '1.6.6';
+        const LABEL_VERSION = '1.6.8';
+        const CONFIRMATION_SELECTOR = 'app-not-correct-confirmation-box, .not-correct-confirmation-box, [data-testid="reported-dialog"]';
         const CODE_128_PATTERNS = [
             '212222', '222122', '222221', '121223', '121322', '131222',
             '122213', '122312', '132212', '221213', '221312', '231212',
@@ -1898,7 +2352,7 @@
         }
 
         function confirmationScope(component) {
-            return component.closest('mat-dialog-container, mat-mdc-dialog-container, [role="dialog"]') || component;
+            return component.closest('mat-dialog-container, mat-mdc-dialog-container, [role="dialog"], [role="alertdialog"]') || component;
         }
 
         function readConfirmation(confirmation) {
@@ -1961,7 +2415,7 @@
 
         function updateConfirmationPreviews() {
             const scopes = new Set(Array.from(document.querySelectorAll(
-                'app-not-correct-confirmation-box, .not-correct-confirmation-box'
+                CONFIRMATION_SELECTOR
             ), confirmationScope));
             for (const scope of scopes) {
                 const details = readConfirmation(scope);
@@ -1969,13 +2423,13 @@
                 if (!preview) {
                     preview = document.createElement('div');
                     preview.dataset.ssLabelUi = 'preview';
-                    preview.style.cssText = 'margin:10px 0 0;font:12px Arial,sans-serif;';
-                    const component = scope.querySelector('app-not-correct-confirmation-box, .not-correct-confirmation-box') || scope;
+                    preview.style.cssText = 'margin:10px 0 0;font-family:var(--stocklinker-font, Arial, sans-serif);font-size:12px;font-weight:600;';
+                    const component = scope.querySelector(CONFIRMATION_SELECTOR) || scope;
                     component.appendChild(preview);
                 }
                 const label = `Etykieta v${LABEL_VERSION}: ${details.orderNumber ? `zamówienie ${details.orderNumber}` : 'numer nieodczytany'}`;
                 if (preview.textContent !== label) preview.textContent = label;
-                preview.style.color = details.orderNumber ? '#2e7d32' : '#b71c1c';
+                preview.style.color = details.orderNumber ? 'var(--stocklinker-success-text, #2e7d32)' : 'var(--stocklinker-danger-text, #b71c1c)';
             }
         }
 
@@ -2029,17 +2483,20 @@
                 'z-index:1000000',
                 'max-width:420px',
                 'padding:12px 16px',
-                'border-radius:6px',
-                'color:#fff',
-                `background:${isError ? '#c62828' : '#2e7d32'}`,
-                'font:600 14px Arial,sans-serif',
-                'box-shadow:0 4px 16px rgba(0,0,0,.3)'
+                'border-radius:var(--stocklinker-radius-md, 6px)',
+                `color:${isError ? 'var(--stocklinker-danger-text, #fff)' : 'var(--stocklinker-success-text, #fff)'}`,
+                `background:${isError ? 'var(--stocklinker-danger-bg, #c62828)' : 'var(--stocklinker-success-bg, #2e7d32)'}`,
+                `border:1px solid ${isError ? 'var(--stocklinker-danger, transparent)' : 'var(--stocklinker-emerald, transparent)'}`,
+                'font-family:var(--stocklinker-font, Arial, sans-serif)',
+                'font-size:14px',
+                'font-weight:600',
+                'box-shadow:var(--stocklinker-shadow-lg, 0 4px 16px rgba(0,0,0,.3))'
             ].join(';');
             if (retry) {
                 const retryButton = document.createElement('button');
                 retryButton.type = 'button';
                 retryButton.textContent = 'Otwórz etykietę';
-                retryButton.style.cssText = 'display:block;margin-top:10px;padding:8px 12px;cursor:pointer;color:#111;background:#fff;border:0;border-radius:4px;font-weight:bold;';
+                retryButton.style.cssText = 'display:block;margin-top:10px;padding:8px 14px;cursor:pointer;color:var(--stocklinker-accent-text, #111);background:var(--stocklinker-accent, #fff);border:0;border-radius:var(--stocklinker-radius-sm, 4px);font-weight:700;';
                 retryButton.addEventListener('click', () => {
                     notice.remove();
                     retry();
@@ -2209,8 +2666,7 @@
             if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return;
             if (normalizeText(button.textContent) !== 'ok') return;
 
-            const component = button.closest('app-not-correct-confirmation-box') ||
-                button.closest('.not-correct-confirmation-box');
+            const component = button.closest(CONFIRMATION_SELECTOR);
             if (!component) return;
             const confirmation = confirmationScope(component);
             if (handledConfirmations.has(confirmation)) return;
@@ -2234,7 +2690,7 @@
         document.addEventListener('pointerdown', event => {
             const button = event.target?.closest?.('button');
             if (!button || normalizeText(button.textContent) !== 'ok') return;
-            const component = button.closest('app-not-correct-confirmation-box') || button.closest('.not-correct-confirmation-box');
+            const component = button.closest(CONFIRMATION_SELECTOR);
             if (!component) return;
             const scope = confirmationScope(component);
             const details = readConfirmation(scope);
@@ -2265,7 +2721,7 @@
     if (!OLX_LABEL_ENABLED) return;
     if (window.top !== window.self || document.getElementById('ss-suite-olx-label')) return;
     const origin = 'https://olx.estila.com.pl';
-    const paths = new Set(['/packing/batch/packing-singles', '/packing/batch/packing']);
+    const paths = new Set(['/packing/batch/packing-singles', '/packing/batch/packing', '/pakownia/pakowanie-jednosztuk', '/pakownia/pakowanie-wielosztuk']);
     const panel = document.createElement('section');
     panel.id = 'ss-suite-olx-label';
     panel.setAttribute('aria-label', 'Etykieta OLX bieżącego zamówienia');
@@ -2282,12 +2738,12 @@
     login.target = '_blank'; login.rel = 'noopener noreferrer'; login.hidden = true;
     panel.append(title, status, print, retry, login);
     GM_addStyle(`
-      #ss-suite-olx-label { position:fixed;right:18px;top:135px;width:258px;max-height:calc(100vh - 160px);overflow:auto;box-sizing:border-box;z-index:10000;padding:15px;border:2px solid #ac285b;border-radius:9px;background:#fff;color:#222;font:14px/1.4 Arial,sans-serif;box-shadow:0 3px 14px #0002; }
+      #ss-suite-olx-label { position:fixed;right:18px;top:135px;width:258px;max-height:calc(100vh - 160px);overflow:auto;box-sizing:border-box;z-index:10000;padding:15px;border:2px solid var(--stocklinker-accent, #ac285b);border-radius:var(--stocklinker-radius-md, 9px);background:var(--stocklinker-surface, #fff);color:var(--stocklinker-text, #222);font:14px/1.4 var(--stocklinker-font, Arial, sans-serif);box-shadow:var(--stocklinker-shadow-lg, 0 3px 14px #0002); }
       #ss-suite-olx-label strong {display:block;font-size:15px;overflow-wrap:anywhere;}
-      #ss-suite-olx-label p {margin:10px 0;}
-      #ss-suite-olx-label a,#ss-suite-olx-label button {display:block;box-sizing:border-box;width:100%;margin-top:9px;padding:10px;border-radius:5px;font:600 13px/1.35 Arial,sans-serif;text-align:center;cursor:pointer;text-decoration:none;}
-      #ss-suite-olx-label a {background:#ac285b;color:#fff;}
-      #ss-suite-olx-label button {border:1px solid #bbb;background:#fff;color:#333;}
+      #ss-suite-olx-label p {margin:10px 0;color:var(--stocklinker-text-muted, inherit);}
+      #ss-suite-olx-label a,#ss-suite-olx-label button {display:block;box-sizing:border-box;width:100%;margin-top:9px;padding:10px;border-radius:var(--stocklinker-radius-sm, 5px);font:600 13px/1.35 var(--stocklinker-font, Arial, sans-serif);text-align:center;cursor:pointer;text-decoration:none;}
+      #ss-suite-olx-label a {background:var(--stocklinker-accent, #ac285b);color:var(--stocklinker-accent-text, #fff);}
+      #ss-suite-olx-label button {border:1px solid var(--stocklinker-border, #bbb);background:var(--stocklinker-surface-sunken, #fff);color:var(--stocklinker-text, #333);}
       #ss-suite-olx-label [hidden] {display:none!important;}
       @media(max-width:900px) { #ss-suite-olx-label {top:auto;bottom:16px;max-height:45vh;width:230px;} }
       @media print { #ss-suite-olx-label {display:none!important;} }
